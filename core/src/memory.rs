@@ -54,6 +54,24 @@ pub enum MemoryError {
     Store(#[from] HistoryError),
 }
 
+/// Embeds `text` with `pipeline` and assembles the [`NewMemory`] row
+/// body — the shared first half of [`store_memory`] and [`store_summary`].
+fn embed_memory_body(
+    pipeline: &mut dyn EmbeddingPipeline,
+    text: String,
+    provenance: Trust,
+    created_at_ms: i64,
+) -> Result<NewMemory, MemoryError> {
+    let vector = pipeline.embed(&text)?;
+    Ok(NewMemory {
+        text,
+        embed_model: pipeline.model_id().to_string(),
+        vector,
+        provenance,
+        created_at_ms,
+    })
+}
+
 /// Embeds `text` with `pipeline` and stores it as a new long-term memory,
 /// returning its row id.
 ///
@@ -68,15 +86,37 @@ pub fn store_memory(
     provenance: Trust,
     created_at_ms: i64,
 ) -> Result<i64, MemoryError> {
-    let text = text.into();
-    let vector = pipeline.embed(&text)?;
-    let id = store.insert_memory(NewMemory {
-        text,
-        embed_model: pipeline.model_id().to_string(),
-        vector,
-        provenance,
-        created_at_ms,
-    })?;
+    let memory = embed_memory_body(pipeline, text.into(), provenance, created_at_ms)?;
+    let id = store.insert_memory(memory)?;
+    Ok(id)
+}
+
+/// Embeds `text` with `pipeline`, stores it as a new memory, and advances
+/// `session_id`'s summarizer watermark to `last_turn_id` in the same
+/// write-actor transaction, returning the memory's row id.
+///
+/// This is the summary-specific counterpart to [`store_memory`]: the
+/// watermark records which `turns.id` produced the memory, so the next
+/// `crate::summarizer` run reads only turns newer than it. Because the
+/// insert and the watermark upsert share one transaction, a failure
+/// (including embedding, which happens first) leaves the watermark where
+/// it was — the same turns are retried on the next run rather than being
+/// skipped — and a success is never half-visible.
+///
+/// `last_turn_id` must be the id of the newest turn whose text went into
+/// `text`; passing an older id would re-summarize the turns after it, a
+/// newer one would drop them.
+pub fn store_summary(
+    store: &HistoryStore,
+    pipeline: &mut dyn EmbeddingPipeline,
+    text: impl Into<String>,
+    provenance: Trust,
+    created_at_ms: i64,
+    session_id: &str,
+    last_turn_id: i64,
+) -> Result<i64, MemoryError> {
+    let memory = embed_memory_body(pipeline, text.into(), provenance, created_at_ms)?;
+    let id = store.insert_memory_with_watermark(memory, session_id, last_turn_id)?;
     Ok(id)
 }
 
@@ -209,6 +249,56 @@ mod tests {
         assert_eq!(all[0].embed_model, "fake-v1");
         assert_eq!(all[0].dim, 16);
         assert_eq!(all[0].provenance, Trust::User);
+    }
+
+    #[test]
+    fn store_summary_stores_the_memory_and_advances_the_watermark() {
+        let store = store();
+        let mut pipeline = FakeEmbedder::new("fake-v1", 16);
+
+        let id = store_summary(
+            &store,
+            &mut pipeline,
+            "the user prefers dark mode",
+            Trust::User,
+            1_000,
+            "s1",
+            42,
+        )
+        .unwrap();
+
+        assert_eq!(store.all_memories().unwrap().len(), 1);
+        assert_eq!(store.summary_watermark("s1").unwrap(), Some(42));
+        // Only the session that was summarized has a watermark — other
+        // sessions' runs must start from their own beginning.
+        assert_eq!(store.summary_watermark("s2").unwrap(), None);
+        assert_eq!(
+            store.get_memory(id).unwrap().unwrap().text,
+            "the user prefers dark mode"
+        );
+    }
+
+    #[test]
+    fn store_summary_failure_leaves_the_watermark_where_it_was() {
+        let store = store();
+        // Seed the index at dimension 8 so the 16-dim insert below is
+        // rejected (DimMismatch) without touching the watermark.
+        let mut small = FakeEmbedder::new("fake-small", 8);
+        store_summary(&store, &mut small, "seed", Trust::User, 1_000, "s1", 10).unwrap();
+
+        let mut large = FakeEmbedder::new("fake-large", 16);
+        let err = store_summary(
+            &store,
+            &mut large,
+            "does not fit",
+            Trust::User,
+            2_000,
+            "s1",
+            99,
+        )
+        .unwrap_err();
+        assert!(matches!(err, MemoryError::Store(_)));
+        assert_eq!(store.summary_watermark("s1").unwrap(), Some(10));
     }
 
     #[test]

@@ -11,13 +11,13 @@
 //!
 //! ## Blocking I/O: caller spawns, this module doesn't `spawn_blocking`
 //!
-//! [`HistoryStore::recent_turns`] and [`crate::memory::store_memory`] are
+//! [`HistoryStore::turns_after`] and [`crate::memory::store_summary`] are
 //! synchronous rusqlite calls — normally exactly what
 //! [`tokio::task::spawn_blocking`] is for. That doesn't fit here: this
 //! function's second argument is `&mut dyn EmbeddingPipeline`, a borrow
 //! with this call's lifetime, and `spawn_blocking`'s closure must be
 //! `'static`. Making the pipeline `'static` (an owned `Arc`/`Box`) would
-//! ripple that requirement into every other `store_memory` caller for no
+//! ripple that requirement into every other `store_summary` caller for no
 //! reason specific to summarization.
 //!
 //! Instead, [`summarize_session`] is documented as blocking-inside-async
@@ -27,12 +27,26 @@
 //! with latency-sensitive work like STT/TTS. This matches how
 //! `HistoryStore::log_turn`'s own doc comment already puts the
 //! spawn-or-spawn_blocking choice on the caller.
+//!
+//! ## Idempotence: the per-session watermark
+//!
+//! This module is meant to be called repeatedly (a timer or idle trigger,
+//! EPIC 10.6), so a run must never distill turns a previous run already
+//! stored — otherwise the memory index fills with near-duplicate summaries
+//! of the same few turns and retrieval crowds out genuinely different
+//! memories. The store keeps a per-session watermark: the highest
+//! `turns.id` a completed run summarized
+//! ([`HistoryStore::summary_watermark`]). Each run reads only turns after
+//! it ([`HistoryStore::turns_after`]) and advances it only in the same
+//! transaction that stores the memory ([`crate::memory::store_summary`]),
+//! so a failed store retries the same turns on the next run instead of
+//! losing them, and a successful one re-reads nothing.
 
 use crate::embedding::EmbeddingPipeline;
 use crate::engine::EngineError;
 use crate::history::{HistoryError, HistoryStore, TurnRecord};
 use crate::llm::{ChatEvent, ChatRequest, LlmEngine, Message, Role, Trust};
-use crate::memory::{store_memory, MemoryError};
+use crate::memory::{store_summary, MemoryError};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -70,7 +84,7 @@ pub enum SummarizerError {
 #[async_trait]
 pub trait Summarizer {
     /// Distills `turns` (oldest first, as returned by
-    /// [`HistoryStore::recent_turns`]) into one summary string.
+    /// [`HistoryStore::turns_after`]) into one summary string.
     ///
     /// Never sees provenance: taint derivation is [`derive_provenance`]'s
     /// job, kept entirely separate from the text of the summary so it
@@ -138,6 +152,18 @@ impl<E: LlmEngine + Send + Sync> Summarizer for LlmSummarizer<E> {
     }
 }
 
+/// Minimum number of new (not-yet-summarized) turns before a run is
+/// worth an LLM round trip plus an embedding.
+///
+/// One is the practical floor the watermark alone would give (zero new
+/// turns means nothing to do), but a lone straggler turn — a half-typed
+/// "ok", an interrupted fragment — distills into a memory that says
+/// almost nothing while still costing a full round trip on every tick.
+/// Requiring two means at least one exchange accumulated; the skipped
+/// turn stays pending (the watermark does not advance) and joins the next
+/// run's batch.
+pub const MIN_NEW_TURNS: usize = 2;
+
 /// Derives the memory entry's provenance from the [`Trust`] of the turns it
 /// was distilled from (SPEC.md §5.1).
 ///
@@ -170,17 +196,57 @@ pub fn derive_provenance(turns: &[TurnRecord]) -> Trust {
     }
 }
 
-/// Reads the most recent `limit` turns of `session_id`, distills them with
-/// `summarizer`, and stores the result as a new long-term memory via
-/// [`store_memory`] — the EPIC 10.4 background summarizer.
+/// Reads the turns of `session_id` that are new since its summarizer
+/// watermark — the "what still needs summarizing" step shared by
+/// [`summarize_session`] and any caller that has to interleave the
+/// embedding pipeline with other work (the chat loop's background
+/// summarizer locks its embedding mutex for only the store step, so it
+/// composes [`pending_turns`], `summarizer.summarize`, [`store_summary`]
+/// itself instead of awaiting [`summarize_session`], which holds
+/// `&mut dyn EmbeddingPipeline` across its own await).
 ///
-/// Returns `Ok(None)` (not an error) when there are no turns for
-/// `session_id` yet: a session that hasn't produced any history is not a
-/// failure, there is simply nothing to distill. Otherwise returns
-/// `Ok(Some(id))` for the newly inserted memory row.
+/// Returns `Ok(None)` when a run should be skipped: no new turns exist
+/// yet (nothing to distill — not an error, same as the empty-history case
+/// [`summarize_session`] has always returned `Ok(None)` for), or fewer
+/// than [`MIN_NEW_TURNS`] have accumulated, where an LLM round trip plus
+/// an embedding would cost more than the single straggler turn is worth.
+/// The skipped turns are not lost: the watermark only advances on a
+/// completed store, so the next call sees them again.
 ///
-/// See this module's doc comment for why the blocking `recent_turns`/
-/// `store_memory` calls inside this `async fn` are the caller's
+/// `limit` (the caller's usual batch size) caps how many turns one run
+/// distills; it never drops turns, because the watermark this run lands
+/// makes the next resume from exactly where this one stopped.
+pub fn pending_turns(
+    store: &HistoryStore,
+    session_id: &str,
+    limit: usize,
+) -> Result<Option<Vec<TurnRecord>>, SummarizerError> {
+    let watermark = store.summary_watermark(session_id)?.unwrap_or(0);
+    let turns = store.turns_after(session_id, watermark, limit)?;
+    if turns.len() < MIN_NEW_TURNS {
+        return Ok(None);
+    }
+    Ok(Some(turns))
+}
+
+/// Distills `session_id`'s pending turns (its newest run of turns since
+/// the stored watermark, at most `limit` per call, see [`pending_turns`])
+/// with `summarizer` and stores the result as a new long-term memory via
+/// [`crate::memory::store_summary`] — the EPIC 10.4 background
+/// summarizer, made safe to run on every tick of a periodic/idle trigger
+/// by [`pending_turns`]' watermark cursor: each run distills only turns
+/// no completed run has distilled before.
+///
+/// Returns `Ok(None)` (not an error) when there is nothing worth running
+/// over — the session has produced no history, or too few new turns have
+/// accumulated (see [`pending_turns`]). Neither is a failure. Otherwise
+/// returns `Ok(Some(id))` for the newly inserted memory row. A store
+/// failure surfaces as an error and leaves the watermark untouched, so
+/// the caller's next run retries those same turns rather than skipping
+/// them.
+///
+/// See this module's doc comment for why the blocking `turns_after`/
+/// `store_summary` calls inside this `async fn` are the caller's
 /// responsibility to isolate (run this whole function via `tokio::spawn`),
 /// rather than this function wrapping them in `spawn_blocking` itself.
 pub async fn summarize_session(
@@ -191,14 +257,29 @@ pub async fn summarize_session(
     limit: usize,
     created_at_ms: i64,
 ) -> Result<Option<i64>, SummarizerError> {
-    let turns = store.recent_turns(session_id, limit)?;
-    if turns.is_empty() {
+    let Some(turns) = pending_turns(store, session_id, limit)? else {
         return Ok(None);
-    }
+    };
+    // `pending_turns` only returns non-empty batches (it skips anything
+    // shorter than MIN_NEW_TURNS), so this cannot be None; `expect` keeps
+    // the invariant local instead of silently passing 0 (an id no turn
+    // can hold) if a future edit to `pending_turns` breaks it.
+    let last_turn_id = turns
+        .last()
+        .expect("pending_turns returns only batches of at least MIN_NEW_TURNS")
+        .id;
 
     let provenance = derive_provenance(&turns);
     let summary = summarizer.summarize(&turns).await?;
-    let id = store_memory(store, pipeline, summary, provenance, created_at_ms)?;
+    let id = store_summary(
+        store,
+        pipeline,
+        summary,
+        provenance,
+        created_at_ms,
+        session_id,
+        last_turn_id,
+    )?;
     Ok(Some(id))
 }
 
@@ -240,6 +321,58 @@ mod tests {
         async fn summarize(&self, _turns: &[TurnRecord]) -> Result<String, SummarizeError> {
             Ok(self.0.clone())
         }
+    }
+
+    /// A [`Summarizer`] that records every batch of turns it is asked to
+    /// distill (as joined text) before returning a fixed string — lets a
+    /// test assert *which* turns a run consumed, not just that a memory
+    /// appeared, which is the whole point of the watermark.
+    struct RecordingSummarizer {
+        batches: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl RecordingSummarizer {
+        fn new() -> Self {
+            Self {
+                batches: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        /// The texts of the turns each call received, oldest first.
+        fn batches(&self) -> Vec<Vec<String>> {
+            self.batches.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Summarizer for RecordingSummarizer {
+        async fn summarize(&self, turns: &[TurnRecord]) -> Result<String, SummarizeError> {
+            self.batches
+                .lock()
+                .unwrap()
+                .push(turns.iter().map(|t| t.text.clone()).collect());
+            Ok(format!("summary of {} turns", turns.len()))
+        }
+    }
+
+    /// Logs one turn for `session_id` and returns its row id.
+    fn log(
+        store: &HistoryStore,
+        session_id: &str,
+        role: &str,
+        text: &str,
+        provenance: Trust,
+    ) -> i64 {
+        store
+            .log_turn(NewTurn {
+                session_id: session_id.to_string(),
+                timestamp_ms: 1_000,
+                role: role.to_string(),
+                text: text.to_string(),
+                provenance,
+                interrupted: false,
+            })
+            .unwrap()
     }
 
     // --- derive_provenance -------------------------------------------------
@@ -385,5 +518,205 @@ mod tests {
         let memories = store.all_memories().unwrap();
         assert_eq!(memories.len(), 1);
         assert_eq!(memories[0].provenance, Trust::ToolUntrusted);
+    }
+
+    // --- watermark / repeat runs ----------------------------------------
+
+    #[tokio::test]
+    async fn a_second_run_with_no_new_turns_stores_nothing() {
+        let store = store();
+        let mut pipeline = FakeEmbedder::new("fake-v1", 16);
+        let summarizer = FixedSummarizer("a standing fact".to_string());
+
+        log(&store, "s1", "user", "first", Trust::User);
+        log(&store, "s1", "assistant", "second", Trust::Assistant);
+
+        let first = summarize_session(&store, &mut pipeline, &summarizer, "s1", 20, 2_000)
+            .await
+            .unwrap();
+        assert!(first.is_some());
+
+        // Same window, nothing new: a duplicate of the same conversation
+        // must not be stored a second time.
+        let second = summarize_session(&store, &mut pipeline, &summarizer, "s1", 20, 2_000)
+            .await
+            .unwrap();
+        assert_eq!(second, None);
+        assert_eq!(store.all_memories().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn after_new_turns_arrive_only_those_new_turns_are_summarized() {
+        let store = store();
+        let mut pipeline = FakeEmbedder::new("fake-v1", 16);
+        let summarizer = RecordingSummarizer::new();
+
+        let t1 = log(&store, "s1", "user", "hello", Trust::User);
+        let t2 = log(&store, "s1", "assistant", "hi", Trust::Assistant);
+
+        summarize_session(&store, &mut pipeline, &summarizer, "s1", 20, 2_000)
+            .await
+            .unwrap();
+
+        let t3 = log(&store, "s1", "user", "the user likes tea", Trust::User);
+        let t4 = log(&store, "s1", "assistant", "noted", Trust::Assistant);
+
+        let id = summarize_session(&store, &mut pipeline, &summarizer, "s1", 20, 3_000)
+            .await
+            .unwrap()
+            .expect("two new turns were pending");
+
+        let batches = summarizer.batches();
+        assert_eq!(batches.len(), 2, "exactly two LLM round trips");
+        assert_eq!(
+            batches[0],
+            vec!["hello".to_string(), "hi".to_string()],
+            "the first run distilled the first two turns (ids {t1}, {t2})"
+        );
+        assert_eq!(
+            batches[1],
+            vec!["the user likes tea".to_string(), "noted".to_string()],
+            "the second run saw only the turns after the watermark (ids {t3}, {t4})"
+        );
+        assert_eq!(store.all_memories().unwrap().len(), 2);
+        assert_eq!(
+            store.summary_watermark("s1").unwrap(),
+            Some(t4),
+            "watermark landed on the newest summarized turn"
+        );
+        assert_eq!(
+            store.get_memory(id).unwrap().unwrap().text,
+            "summary of 2 turns"
+        );
+        // Other sessions still start from their own beginning.
+        assert_eq!(store.summary_watermark("others").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn fewer_than_min_new_turns_skips_the_run_and_keeps_them_pending() {
+        let store = store();
+        let mut pipeline = FakeEmbedder::new("fake-v1", 16);
+        let summarizer = RecordingSummarizer::new();
+
+        log(&store, "s1", "user", "ok", Trust::User);
+
+        let result = summarize_session(&store, &mut pipeline, &summarizer, "s1", 20, 2_000)
+            .await
+            .unwrap();
+
+        assert_eq!(result, None, "one straggler turn is not worth a round trip");
+        assert!(summarizer.batches().is_empty());
+        assert!(store.all_memories().unwrap().is_empty());
+        assert_eq!(
+            store.summary_watermark("s1").unwrap(),
+            None,
+            "a skipped run must not claim the turn it skipped"
+        );
+
+        // The skipped turn is not lost: it joins the next batch.
+        log(
+            &store,
+            "s1",
+            "assistant",
+            "ready when you are",
+            Trust::Assistant,
+        );
+        let next = summarize_session(&store, &mut pipeline, &summarizer, "s1", 20, 3_000)
+            .await
+            .unwrap();
+        assert!(next.is_some());
+        assert_eq!(
+            summarizer.batches(),
+            vec![vec!["ok".to_string(), "ready when you are".to_string()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_store_leaves_the_watermark_unchanged_so_the_turns_are_retried() {
+        let store = store();
+        // Seed the vector index at dimension 8, so the 16-dim summarizer
+        // below fails at the store step (DimMismatch) — the issue's
+        // "failed store" case without needing a broken LLM backend.
+        let mut small = FakeEmbedder::new("fake-small", 8);
+        store_summary(&store, &mut small, "seed", Trust::User, 1_000, "other", 1).unwrap();
+
+        log(&store, "s1", "user", "turn one", Trust::User);
+        log(&store, "s1", "assistant", "turn two", Trust::Assistant);
+
+        let summarizer = RecordingSummarizer::new();
+        let mut bad_pipeline = FakeEmbedder::new("fake-fail", 16);
+        let err = summarize_session(&store, &mut bad_pipeline, &summarizer, "s1", 20, 2_000)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SummarizerError::Memory(_)));
+        assert_eq!(
+            store.summary_watermark("s1").unwrap(),
+            None,
+            "a failed store must not advance the watermark — the turns are
+            still pending"
+        );
+
+        // Retry with a pipeline that fits the established index: the same
+        // turns are summarized, proving nothing was lost or skipped.
+        let mut good_pipeline = FakeEmbedder::new("fake-small", 8);
+        let id = summarize_session(&store, &mut good_pipeline, &summarizer, "s1", 20, 2_000)
+            .await
+            .unwrap()
+            .expect("the failed run's turns are retried");
+        assert!(
+            store.get_memory(id).unwrap().is_some(),
+            "the retry stores the memory the failed run could not"
+        );
+        assert_eq!(
+            store.summary_watermark("s1").unwrap(),
+            Some(2),
+            "both original turns are the batch that succeeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_limiter_caps_one_run_without_ever_dropping_turns() {
+        let store = store();
+        let mut pipeline = FakeEmbedder::new("fake-v1", 16);
+        let summarizer = RecordingSummarizer::new();
+
+        for i in 0..5 {
+            log(&store, "s1", "user", &format!("turn {i}"), Trust::User);
+        }
+
+        summarize_session(&store, &mut pipeline, &summarizer, "s1", 2, 2_000)
+            .await
+            .unwrap();
+        summarize_session(&store, &mut pipeline, &summarizer, "s1", 2, 3_000)
+            .await
+            .unwrap();
+        // Only turn 4 is pending now (1 < MIN_NEW_TURNS), so the run skips
+        // and waits; a 6th turn joins it rather than speeding past it.
+        assert_eq!(
+            summarize_session(&store, &mut pipeline, &summarizer, "s1", 2, 4_000)
+                .await
+                .unwrap(),
+            None
+        );
+        log(&store, "s1", "assistant", "turn 5", Trust::Assistant);
+        summarize_session(&store, &mut pipeline, &summarizer, "s1", 2, 5_000)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            summarizer.batches(),
+            vec![
+                vec!["turn 0".to_string(), "turn 1".to_string()],
+                vec!["turn 2".to_string(), "turn 3".to_string()],
+                vec!["turn 4".to_string(), "turn 5".to_string()],
+            ],
+            "every turn shows up in exactly one batch, in order"
+        );
+        assert_eq!(store.all_memories().unwrap().len(), 3);
+        assert_eq!(
+            store.summary_watermark("s1").unwrap(),
+            Some(6),
+            "all five original turns plus the sixth are claimed"
+        );
     }
 }
