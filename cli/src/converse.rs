@@ -1008,20 +1008,36 @@ async fn run_loop(
                     // Not `summarize_session` directly: that function holds
                     // its `&mut dyn EmbeddingPipeline` argument across its
                     // own internal `.await`, which makes the resulting
-                    // future `!Send` and unspawnable — inlined here instead,
-                    // so the concrete `MiniLmEmbedder` guard is only
-                    // touched by the synchronous `store_memory` call, never
-                    // held across an `.await` point.
-                    let turns = match store.recent_turns(DEFAULT_SESSION_ID, SUMMARY_TURN_LIMIT) {
-                        Ok(turns) => turns,
+                    // future `!Send` and unspawnable — composed here from
+                    // its steps instead, so the concrete `MiniLmEmbedder`
+                    // guard is only touched by the synchronous
+                    // `store_summary` call, never held across an `.await`
+                    // point.
+                    //
+                    // `pending_turns` reads only turns newer than this
+                    // session's stored watermark, so this task can run on
+                    // every tick without re-summarizing (and re-storing)
+                    // the same conversation over and over; if there is
+                    // nothing new, it returns `None` and we do nothing.
+                    let turns = match marceline_core::pending_turns(
+                        &store,
+                        DEFAULT_SESSION_ID,
+                        SUMMARY_TURN_LIMIT,
+                    ) {
+                        Ok(None) => return,
+                        Ok(Some(turns)) => turns,
                         Err(err) => {
-                            tracing::error!(%err, "background summarizer could not read recent turns");
+                            tracing::error!(%err, "background summarizer could not read pending turns");
                             return;
                         }
                     };
-                    if turns.is_empty() {
+                    // `pending_turns` guarantees at least
+                    // `MIN_NEW_TURNS`, so this is always `Some`; the
+                    // `else` keeps that invariant from becoming a panic
+                    // if the threshold changes.
+                    let Some(last_turn_id) = turns.last().map(|turn| turn.id) else {
                         return;
-                    }
+                    };
                     let provenance = marceline_core::derive_provenance(&turns);
                     let summary = match summarizer.summarize(&turns).await {
                         Ok(summary) => summary,
@@ -1031,9 +1047,15 @@ async fn run_loop(
                         }
                     };
                     let mut pipeline = pipeline.lock().await;
-                    if let Err(err) =
-                        marceline_core::store_memory(&store, &mut *pipeline, summary, provenance, now_ms())
-                    {
+                    if let Err(err) = marceline_core::store_summary(
+                        &store,
+                        &mut *pipeline,
+                        summary,
+                        provenance,
+                        now_ms(),
+                        DEFAULT_SESSION_ID,
+                        last_turn_id,
+                    ) {
                         tracing::error!(%err, "failed to store distilled memory");
                     }
                 });

@@ -220,9 +220,22 @@ const CREATE_MEMORIES_TABLE: &str = "
     );
 ";
 
+/// The summarizer's per-session watermark: the highest
+/// `turns.id` of `session_id` that has already been distilled into a
+/// memory. One row per session; `turns.id` is the autoincrement primary
+/// key of `turns`, so it doubles as a gap-free cursor into conversation
+/// history — re-reading past it would summarize the same turns again, and
+/// jumping ahead of it would skip turns entirely.
+const CREATE_SUMMARY_WATERMARKS_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS summary_watermarks (
+        session_id   TEXT    PRIMARY KEY,
+        last_turn_id INTEGER NOT NULL
+    );
+";
+
 /// Opens `path` (creating it and its parent directory if needed), enables
-/// WAL mode, registers the `sqlite-vec` extension, and creates the `turns`
-/// and `memories` tables if absent.
+/// WAL mode, registers the `sqlite-vec` extension, and creates the
+/// `turns`, `memories`, and `summary_watermarks` tables if absent.
 ///
 /// WAL mode is a per-database-file setting that persists once written, but
 /// every connection this module opens (write actor and each reader) sets it
@@ -240,6 +253,7 @@ fn open_and_prepare(path: &Path) -> Result<Connection, rusqlite::Error> {
     conn.pragma_update(None, "busy_timeout", 5_000)?;
     conn.execute_batch(CREATE_TURNS_TABLE)?;
     conn.execute_batch(CREATE_MEMORIES_TABLE)?;
+    conn.execute_batch(CREATE_SUMMARY_WATERMARKS_TABLE)?;
     Ok(conn)
 }
 
@@ -347,6 +361,19 @@ fn vector_to_blob(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
+/// A summarizer watermark to advance inside the same transaction as the
+/// memory insert it belongs to: the memory and the watermark
+/// that says which turns produced it must land together, or a run that
+/// stored a memory but crashed before recording its watermark will
+/// re-summarize those turns on the next call (duplicate), and the reverse
+/// order would skip them entirely (lost).
+struct SummaryWatermark {
+    /// Session whose summarizer cursor this is.
+    session_id: String,
+    /// Highest `turns.id` distilled into the memory being stored.
+    last_turn_id: i64,
+}
+
 /// A command sent to the write actor thread.
 enum WriteCommand {
     LogTurn {
@@ -355,6 +382,9 @@ enum WriteCommand {
     },
     InsertMemory {
         memory: NewMemory,
+        /// When set, advances `summary_watermarks` for this session in the
+        /// same transaction as the memory insert.
+        watermark: Option<SummaryWatermark>,
         reply: std_mpsc::SyncSender<Result<i64, HistoryError>>,
     },
     /// Atomically swaps every memory's vector (and `embed_model`/`dim`) for
@@ -456,7 +486,11 @@ impl HistoryStore {
                             .map_err(HistoryError::from);
                         let _ = reply.send(result);
                     }
-                    WriteCommand::InsertMemory { memory, reply } => {
+                    WriteCommand::InsertMemory {
+                        memory,
+                        watermark,
+                        reply,
+                    } => {
                         let result = (|| -> Result<i64, HistoryError> {
                             let dim = memory.vector.len();
                             ensure_vec_table(&conn, dim)?;
@@ -478,6 +512,20 @@ impl HistoryStore {
                                 "INSERT INTO memories_vec (rowid, embedding) VALUES (?1, ?2)",
                                 params![id, vector_to_blob(&memory.vector)],
                             )?;
+                            if let Some(watermark) = &watermark {
+                                // Advances only forward: a stale (smaller)
+                                // cursor must never rewind past turns that
+                                // were already summarized.
+                                tx.execute(
+                                    "INSERT INTO summary_watermarks (session_id, last_turn_id)
+                                     VALUES (?1, ?2)
+                                     ON CONFLICT(session_id) DO UPDATE
+                                     SET last_turn_id = excluded.last_turn_id
+                                     WHERE excluded.last_turn_id
+                                           > summary_watermarks.last_turn_id",
+                                    params![watermark.session_id, watermark.last_turn_id],
+                                )?;
+                            }
                             tx.commit()?;
                             Ok(id)
                         })();
@@ -667,14 +715,103 @@ impl HistoryStore {
     /// actually writes it, alongside `turns`, through the single write
     /// actor.
     pub fn insert_memory(&self, memory: NewMemory) -> Result<i64, HistoryError> {
+        self.insert_memory_inner(memory, None)
+    }
+
+    /// Like [`HistoryStore::insert_memory`], but also advances
+    /// `session_id`'s summarizer watermark to `last_turn_id` in the same
+    /// write-actor transaction, so memory and cursor can never disagree.
+    ///
+    /// The memory and the watermark commit or roll back together, so a
+    /// failed insert leaves the watermark untouched (the same turns are
+    /// retried next run) and a successful one can never be observed
+    /// without its watermark (the turns are never re-summarized).
+    ///
+    /// `crate::memory::store_summary` is the usual entry point — it
+    /// computes `memory.vector` before calling this, since embedding must
+    /// not happen on the write actor thread.
+    pub fn insert_memory_with_watermark(
+        &self,
+        memory: NewMemory,
+        session_id: &str,
+        last_turn_id: i64,
+    ) -> Result<i64, HistoryError> {
+        self.insert_memory_inner(
+            memory,
+            Some(SummaryWatermark {
+                session_id: session_id.to_string(),
+                last_turn_id,
+            }),
+        )
+    }
+
+    /// Sends a `WriteCommand::InsertMemory` and blocks for the actor's
+    /// reply — `watermark: None` for a plain insert (the public wrappers
+    /// split apart, but the wire format is one command).
+    fn insert_memory_inner(
+        &self,
+        memory: NewMemory,
+        watermark: Option<SummaryWatermark>,
+    ) -> Result<i64, HistoryError> {
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
         self.write_tx
             .send(WriteCommand::InsertMemory {
                 memory,
+                watermark,
                 reply: reply_tx,
             })
             .map_err(|_| HistoryError::WriteActorGone)?;
         reply_rx.recv().map_err(|_| HistoryError::WriteActorGone)?
+    }
+
+    /// Reads `session_id`'s summarizer watermark: the highest
+    /// `turns.id` already distilled into a memory, or `None` if no run
+    /// has completed for this session yet ("start from the beginning").
+    ///
+    /// A plain reader — it opens its own connection rather than going
+    /// through the write actor, same as every other read method here.
+    pub fn summary_watermark(&self, session_id: &str) -> Result<Option<i64>, HistoryError> {
+        let conn = open_and_prepare(&self.db_path).map_err(|source| HistoryError::Open {
+            path: self.db_path.clone(),
+            source,
+        })?;
+        conn.query_row(
+            "SELECT last_turn_id FROM summary_watermarks WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(HistoryError::from)
+    }
+
+    /// Reads `session_id`'s turns with `id > after_id`, oldest first,
+    /// capped at `limit` rows — the summarizer's cursor read:
+    /// `after_id` is its stored watermark (or 0 for a first run), so
+    /// already-summarized turns are never reread, and a `limit` only
+    /// bounds the size of one batch, never drops turns, because the next
+    /// run resumes from the watermark this batch lands.
+    pub fn turns_after(
+        &self,
+        session_id: &str,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<TurnRecord>, HistoryError> {
+        let conn = open_and_prepare(&self.db_path).map_err(|source| HistoryError::Open {
+            path: self.db_path.clone(),
+            source,
+        })?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, timestamp_ms, role, text, provenance, interrupted
+             FROM turns
+             WHERE session_id = ?1 AND id > ?2
+             ORDER BY id ASC
+             LIMIT ?3",
+        )?;
+        let turns = stmt
+            .query_map(params![session_id, after_id, limit as i64], row_to_turn)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(turns)
     }
 
     /// Reads every memory row, oldest first. Used for listing and as the
@@ -1091,5 +1228,90 @@ mod tests {
 
         let err = store.delete_memory(999).unwrap_err();
         assert!(matches!(err, HistoryError::NotFound { id: 999 }));
+    }
+
+    #[test]
+    fn summary_watermark_is_none_until_a_session_is_summarized() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(dir.path().join("history.db")).unwrap();
+
+        assert_eq!(store.summary_watermark("s1").unwrap(), None);
+        store
+            .insert_memory_with_watermark(new_memory("summary", vec![1.0, 0.0]), "s1", 7)
+            .unwrap();
+        assert_eq!(store.summary_watermark("s1").unwrap(), Some(7));
+        // A different session's cursor is independent.
+        assert_eq!(store.summary_watermark("s2").unwrap(), None);
+    }
+
+    #[test]
+    fn the_watermark_only_ever_moves_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(dir.path().join("history.db")).unwrap();
+
+        store
+            .insert_memory_with_watermark(new_memory("a", vec![1.0, 0.0]), "s1", 10)
+            .unwrap();
+        // A stale run (e.g. an old retry) must not rewind past turns that
+        // are already summarized.
+        store
+            .insert_memory_with_watermark(new_memory("b", vec![1.0, 0.0]), "s1", 4)
+            .unwrap();
+        assert_eq!(store.summary_watermark("s1").unwrap(), Some(10));
+    }
+
+    #[test]
+    fn turns_after_reads_only_newer_turns_oldest_first_and_scoped_to_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(dir.path().join("history.db")).unwrap();
+
+        let first = store
+            .log_turn(turn("s1", "user", "first", Trust::User))
+            .unwrap();
+        store
+            .log_turn(turn("s1", "assistant", "second", Trust::Assistant))
+            .unwrap();
+        store
+            .log_turn(turn("s2", "user", "other", Trust::User))
+            .unwrap();
+
+        let turns = store.turns_after("s1", first, 10).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].text, "second");
+
+        // A session with no watermark yet reads from the very beginning.
+        let all = store.turns_after("s1", 0, 10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].text, "first");
+        assert_eq!(all[1].text, "second");
+    }
+
+    #[test]
+    fn turns_after_caps_a_batch_without_claiming_its_full_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(dir.path().join("history.db")).unwrap();
+
+        let mut last = 0;
+        for i in 0..5 {
+            last = store
+                .log_turn(turn("s1", "user", &format!("turn {i}"), Trust::User))
+                .unwrap();
+        }
+
+        let batch = store.turns_after("s1", 0, 2).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].text, "turn 0");
+        assert_eq!(batch[1].text, "turn 1");
+        // The next run resumes exactly where this one stopped — the cap
+        // bounds one batch, it never skips the turns beyond it.
+        let rest = store
+            .turns_after("s1", batch.last().unwrap().id, 2)
+            .unwrap();
+        assert_eq!(rest.len(), 2);
+        assert_eq!(rest[0].text, "turn 2");
+        let tail = store.turns_after("s1", rest.last().unwrap().id, 2).unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].text, "turn 4");
+        assert_eq!(store.turns_after("s1", last, 2).unwrap().len(), 0);
     }
 }

@@ -53,7 +53,7 @@ pub use llm::{
 pub use mcp::{register_mcp_tools, McpCallOutcome, McpClient, McpError, McpTool, McpToolInfo};
 pub use memory::{
     compile_prompt_with_retrieval, ensure_current_embed_model, reembed_all, retrieve_similar,
-    store_memory, MemoryError,
+    store_memory, store_summary, MemoryError,
 };
 pub use orchestrator::{
     ConversationEvent, ConversationState, FailedStage, IllegalTransition, Orchestrator, Stages,
@@ -64,8 +64,8 @@ pub use stt::{
     TranscriptStream,
 };
 pub use summarizer::{
-    derive_provenance, summarize_session, LlmSummarizer, SummarizeError, Summarizer,
-    SummarizerError,
+    derive_provenance, pending_turns, summarize_session, LlmSummarizer, SummarizeError, Summarizer,
+    SummarizerError, MIN_NEW_TURNS,
 };
 pub use supervisor::{HealthView, Supervisor, WorkerSpec, WorkerState};
 pub use thinking::{
